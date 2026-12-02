@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>大文件上传 + 云端解析 Demo</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", sans-serif; padding: 24px; background:#f5f6f8; color:#222; }
+  h1 { font-size: 20px; }
+  .card { background:#fff; border-radius:10px; padding:18px 20px; margin-bottom:18px; box-shadow:0 2px 8px rgba(0,0,0,.06); }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  button { background:#2a6df4; color:#fff; border:none; padding:8px 16px; border-radius:6px; cursor:pointer; font-size:14px; }
+  button:disabled { background:#a9bdf0; cursor:not-allowed; }
+  button.ghost { background:#eef2fb; color:#2a6df4; }
+  input[type=text] { width:100%; box-sizing:border-box; padding:8px 10px; border:1px solid #d5d9e0; border-radius:6px; font-size:13px; }
+  .progress-wrap { background:#e9edf5; border-radius:6px; height:14px; overflow:hidden; margin:10px 0; }
+  .progress-bar { background:#2a6df4; height:100%; width:0; transition:width .2s; }
+  .log { font-family: Consolas, monospace; font-size:12px; color:#555; max-height:140px; overflow:auto; background:#fafbfc; padding:8px; border-radius:6px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid #eef0f3; }
+  th { color:#666; font-weight:500; background:#fafbfc; }
+  .empty { color:#999; font-size:13px; padding:12px 0; }
+  .tag { display:inline-block; background:#e8f0ff; color:#2a6df4; border-radius:4px; padding:1px 6px; font-size:12px; margin-right:6px;}
+</style>
+</head>
+<body>
+
+<h1>大文件上传 + 云端流式解析 Demo</h1>
+
+<!-- ============ 第一步：上传 ============ -->
+<div class="card">
+  <h2>第一步：分片上传大 TXT 文件</h2>
+  <p style="font-size:13px;color:#666;margin:0 0 10px;">
+    选择文件后，前端会按 2MB 切片，逐片上传。大文件不会卡死页面。
+  </p>
+  <input type="file" id="fileInput" accept=".txt">
+  <div style="margin-top:12px;">
+    <button id="uploadBtn" disabled>开始上传</button>
+    <button id="parseBtn" class="ghost" disabled>通知云端解析</button>
+  </div>
+  <div class="progress-wrap"><div class="progress-bar" id="progressBar"></div></div>
+  <div style="font-size:12px;color:#666;" id="uploadStatus">等待选择文件…</div>
+  <div class="log" id="uploadLog"></div>
+</div>
+
+<!-- ============ 规则配置 ============ -->
+<div class="card">
+  <h2>自定义匹配规则（传给云函数）</h2>
+  <p style="font-size:13px;color:#666;margin:0 0 8px;">
+    填写一个正则表达式，云函数会逐行匹配，命中的行会被解析成 JSON 存库。
+  </p>
+  <input type="text" id="rulePattern" value="ERROR|WARN" placeholder="例如：ERROR|WARN 或 ^\\d{4}-\\d{2}-\\d{2}">
+  <div style="font-size:12px;color:#888;margin-top:6px;">当前规则：匹配包含 ERROR 或 WARN 的行</div>
+</div>
+
+<!-- ============ 第三步：读取展示 ============ -->
+<div class="card">
+  <h2>第三步：读取解析后的 JSON 数据</h2>
+  <div style="margin-bottom:10px;">
+    <button id="loadBtn" class="ghost">刷新数据</button>
+    <span style="font-size:12px;color:#888;margin-left:8px;" id="countInfo"></span>
+  </div>
+  <table>
+    <thead>
+      <tr><th style="width:60px;">#</th><th>原始行内容</th><th style="width:160px;">解析时间</th></tr>
+    </thead>
+    <tbody id="resultBody">
+      <tr><td colspan="3" class="empty">暂无数据，请先上传并解析。</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<script>
+/* =========================================================
+ *  配置区：接入真实 uniCloud 时，把下面的 mock 替换成真实调用
+ * =======================================================*/
+const CHUNK_SIZE = 2 * 1024 * 1024; // 2MB 一片
+let selectedFile = null;
+let currentFileId = null;   // 模拟云存储 fileID
+let uploadedParts = 0;
+let totalParts = 0;
+
+/* ---------- DOM ---------- */
+const fileInput   = document.getElementById('fileInput');
+const uploadBtn   = document.getElementById('uploadBtn');
+const parseBtn    = document.getElementById('parseBtn');
+const loadBtn     = document.getElementById('loadBtn');
+const progressBar = document.getElementById('progressBar');
+const uploadStatus= document.getElementById('uploadStatus');
+const uploadLog   = document.getElementById('uploadLog');
+const resultBody  = document.getElementById('resultBody');
+const countInfo   = document.getElementById('countInfo');
+const rulePattern = document.getElementById('rulePattern');
+
+/* ---------- 日志工具 ---------- */
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  uploadLog.innerHTML += `[${t}] ${msg}<br>`;
+  uploadLog.scrollTop = uploadLog.scrollHeight;
+}
+
+/* =========================================================
+ *  第一步：分片上传
+ * =======================================================*/
+fileInput.addEventListener('change', (e) => {
+  selectedFile = e.target.files[0] || null;
+  if (!selectedFile) return;
+  totalParts = Math.ceil(selectedFile.size / CHUNK_SIZE);
+  uploadedParts = 0;
+  progressBar.style.width = '0%';
+  uploadStatus.textContent =
+    `已选择：${selectedFile.name}（${(selectedFile.size/1024/1024).toFixed(2)} MB，共 ${totalParts} 片）`;
+  uploadBtn.disabled = false;
+  parseBtn.disabled = true;
+  uploadLog.innerHTML = '';
+});
+
+uploadBtn.addEventListener('click', async () => {
+  if (!selectedFile) return;
+  uploadBtn.disabled = true;
+  parseBtn.disabled = true;
+
+  // 模拟：向云端申请一个 fileID
+  currentFileId = 'cloud://mock/' + Date.now() + '_' + selectedFile.name;
+  log(`申请到 fileID：${currentFileId}`);
+
+  for (let i = 0; i < totalParts; i++) {
+    const start = i * CHUNK_SIZE;
+    const end   = Math.min(start + CHUNK_SIZE, selectedFile.size);
+    const blob  = selectedFile.slice(start, end);
+
+    try {
+      await uploadChunk(blob, i, currentFileId);
+      uploadedParts++;
+      const pct = Math.round((uploadedParts / totalParts) * 100);
+      progressBar.style.width = pct + '%';
+      uploadStatus.textContent = `上传中… ${pct}%（${uploadedParts}/${totalParts} 片）`;
+      log(`第 ${i + 1} 片上传成功（${(blob.size/1024).toFixed(0)} KB）`);
+    } catch (err) {
+      log(`第 ${i + 1} 片上传失败：${err.message}`);
+      uploadBtn.disabled = false;
+      return;
+    }
+  }
+
+  // 通知云端合并分片
+  await mergeChunks(currentFileId, totalParts);
+  uploadStatus.textContent = `上传完成 ✅ 共 ${totalParts} 片，已通知云端合并。`;
+  parseBtn.disabled = false;
+  log('全部分片上传完成，可以点击「通知云端解析」。');
+});
+
+/* 上传单个分片（这里用延时模拟网络请求） */
+function uploadChunk(blob, index, fileId) {
+  return new Promise((resolve, reject) => {
+    /* -------- 真实 uniCloud 写法（替换掉下面的 setTimeout） --------
+    const res = await uniCloud.uploadFile({
+      filePath: blob,                 // 小程序端需先转成临时路径
+      cloudPath: `tmp/${fileId}/part_${index}`,
+      onUploadProgress: () => {}
+    });
+    resolve(res.fileID);
+    ------------------------------------------------------------- */
+    setTimeout(() => {
+      // 模拟偶发失败，可删掉
+      if (Math.random() < 0.02) return reject(new Error('网络抖动'));
+      resolve();
+    }, 120);
+  });
+}
+
+/* 通知云端合并分片 */
+function mergeChunks(fileId, parts) {
+  return new Promise((resolve) => {
+    /* -------- 真实 uniCloud 写法 --------
+    await uniCloud.callFunction({
+      name: 'mergeChunks',
+      data: { fileId, parts }
+    });
+    ------------------------------------- */
+    log(`云端已开始合并 ${parts} 个分片…`);
+    setTimeout(resolve, 400);
+  });
+}
+
+/* =========================================================
+ *  第二步触发：调用云函数解析
+ * =======================================================*/
+parseBtn.addEventListener('click', async () => {
+  if (!currentFileId) return;
+  parseBtn.disabled = true;
+  uploadStatus.textContent = '云端解析中，请稍候…';
+  log('调用云函数 parseTxtAndSave…');
+
+  const pattern = rulePattern.value.trim() || 'ERROR|WARN';
+
+  try {
+    /* -------- 真实 uniCloud 写法 --------
+    const res = await uniCloud.callFunction({
+      name: 'parseTxtAndSave',
+      data: {
+        fileID: currentFileId,
+        collectionName: 'parsed_txt',
+        rules: { type: 'regex', pattern, flags: '' }
+      }
+    });
+    log('云函数返回：' + JSON.stringify(res.result));
+    ------------------------------------- */
+
+    // —— 浏览器演示版：本地模拟云函数解析结果 ——
+    await mockCloudParse(selectedFile, pattern);
+
+    uploadStatus.textContent = '解析完成 ✅ 数据已写入云数据库。';
+    log('解析完成，点击下方「刷新数据」查看结果。');
+    loadParsedData();
+  } catch (err) {
+    log('解析失败：' + err.message);
+  } finally {
+    parseBtn.disabled = false;
+  }
+});
+
+/* =========================================================
+ *  第三步：读取解析后的 JSON 数据
+ * =======================================================*/
+loadBtn.addEventListener('click', loadParsedData);
+
+async function loadParsedData() {
+  /* -------- 真实 uniCloud 写法 --------
+  const db = uniCloud.database();
+  const res = await db.collection('parsed_txt')
+                      .orderBy('parsedAt', 'desc')
+                      .skip(0).limit(50)
+                      .get();
+  renderRows(res.data);
+  ------------------------------------- */
+
+  // 浏览器演示版：从 localStorage 读
+  const rows = JSON.parse(localStorage.getItem('parsed_txt') || '[]');
+  renderRows(rows);
+}
+
+function renderRows(rows) {
+  countInfo.textContent = `共 ${rows.length} 条（最多展示 50 条）`;
+  if (!rows.length) {
+    resultBody.innerHTML =
+      '<tr><td colspan="3" class="empty">暂无数据，请先上传并解析。</td></tr>';
+    return;
+  }
+  resultBody.innerHTML = rows.slice(0, 50).map((r, i) => `
+    <tr>
+      <td>${i + 1}</td>
+      <td>${escapeHtml(r.rawContent)}</td>
+      <td>${new Date(r.parsedAt).toLocaleString()}</td>
+    </tr>
+  `).join('');
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
+}
+
+/* =========================================================
+ *  浏览器演示专用：模拟云函数流式解析（真实环境请删掉）
+ *  它做的事和 Node 云函数一模一样：逐行读、正则匹配、入库
+ * =======================================================*/
+function mockCloudParse(file, pattern) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    const re = new RegExp(pattern);
+    const result = [];
+    let offset = 0;
+    let remainder = '';
+
+    // 用 slice + FileReader 模拟流式读取，避免一次性读入整个文件
+    function readNext() {
+      if (offset >= file.size) {
+        // 处理最后残留
+        if (remainder && re.test(remainder)) {
+          result.push({ rawContent: remainder, parsedAt: Date.now() });
+        }
+        // 写入“云数据库”（这里用 localStorage 代替）
+        localStorage.setItem('parsed_txt', JSON.stringify(result));
+        console.log(`[mock] 解析完成，命中 ${result.length} 行`);
+        resolve();
+        return;
+      }
+
+      const end = Math.min(offset + CHUNK_SIZE, file.size);
+      const blob = file.slice(offset, end);
+      const fr = new FileReader();
+
+      fr.onload = () => {
+        const text = remainder + fr.result;
+        const lines = text.split(/\r?\n/);
+        remainder = lines.pop(); // 最后一行可能不完整，留到下次
+
+        for (const line of lines) {
+          if (re.test(line)) {
+            result.push({ rawContent: line, parsedAt: Date.now() });
+          }
+        }
+        offset = end;
+        readNext(); // 继续读下一块
+      };
+      fr.readAsText(blob);
+    }
+
+    readNext();
+  });
+}
+</script>
+</body>
+</html>

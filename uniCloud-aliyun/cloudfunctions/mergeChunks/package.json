@@ -1,0 +1,7 @@
+{
+  "name": "mergeChunks",
+  "dependencies": {},
+  "extensions": {
+    "uni-cloud-jql": {}
+  }
+}
